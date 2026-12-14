@@ -6,6 +6,7 @@ set -euo pipefail
 
 VM_NAME="${VM_NAME:-win11-vfio}"
 VM_DIR="${VM_DIR:-$HOME/VMs}"
+DISK_SIZE="${DISK_SIZE:-120G}"
 ISO_DIR="$VM_DIR/isos"
 STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/winvm-terminal"
 BACKUP_DIR="$STATE_DIR/backups"
@@ -82,9 +83,15 @@ grep -qi "AuthenticAMD" /proc/cpuinfo && IOMMU_FLAG="amd_iommu=on"
 echo "Detected discrete GPU: $GPU_ADDR ($PCI_IDS), IOMMU flag: $IOMMU_FLAG"
 
 sudo pacman -S --needed --noconfirm qemu-full libvirt virt-manager edk2-ovmf dnsmasq iptables-nft swtpm wget
-command -v looking-glass-client &>/dev/null || {
-  echo "Note: looking-glass-client not found. Install 'looking-glass' from the AUR (e.g. yay -S looking-glass)."
-}
+if ! command -v looking-glass-client &>/dev/null; then
+  if command -v yay &>/dev/null; then
+    yay -S --needed --noconfirm looking-glass || echo "Warning: AUR looking-glass build failed; install manually later."
+  elif command -v paru &>/dev/null; then
+    paru -S --needed --noconfirm looking-glass || echo "Warning: AUR looking-glass build failed; install manually later."
+  else
+    echo "Note: looking-glass-client not found. Install 'looking-glass' from the AUR (e.g. yay -S looking-glass)."
+  fi
+fi
 
 sudo systemctl enable --now libvirtd
 sudo virsh net-autostart default 2>/dev/null || true
@@ -125,7 +132,7 @@ VM_VCPUS=$(( TOTAL_CPUS >= 12 ? 8 : (TOTAL_CPUS / 2) ))
 [[ "$VM_RAM_GB" -lt 4 ]] && VM_RAM_GB=4
 [[ "$VM_VCPUS" -lt 2 ]] && VM_VCPUS=2
 
-[[ ! -f "$VM_DIR/${VM_NAME}.qcow2" ]] && qemu-img create -f qcow2 "$VM_DIR/${VM_NAME}.qcow2" 120G
+[[ ! -f "$VM_DIR/${VM_NAME}.qcow2" ]] && qemu-img create -f qcow2 "$VM_DIR/${VM_NAME}.qcow2" "$DISK_SIZE"
 
 GPU_BUS="0x${GPU_ADDR:5:2}"; GPU_SLOT="0x${GPU_ADDR:8:2}"; GPU_FUNC="0x${GPU_ADDR:11:1}"
 AUD_XML=""
@@ -167,6 +174,10 @@ cat <<XML > "/tmp/${VM_NAME}.xml"
 </domain>
 XML
 
-sudo virsh define "/tmp/${VM_NAME}.xml"
+if sudo virsh dominfo "$VM_NAME" &>/dev/null; then
+  echo "VM '$VM_NAME' already exists in libvirt; keeping existing VM definition."
+else
+  sudo virsh define "/tmp/${VM_NAME}.xml"
+fi
 rm -f "/tmp/${VM_NAME}.xml"
-echo "=== VFIO VM setup complete! Reboot, then run setup/install-host.sh ==="
+echo "=== VFIO VM setup complete! ==="

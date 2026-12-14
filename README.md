@@ -55,35 +55,29 @@ Before changing anything on my system:
 
 ## Installation
 
-### Step 1: Install the Omarchy Shell Plugin
+### Option A: One-Script Full Setup (Recommended)
+
+Clone the repository and run `./install.sh` — it walks you through every step in order (plugin install, packages, VFIO bootloader/initramfs setup with backups, Windows VM creation, and automatic GPU sleep/prepare):
+
+```bash
+git clone https://github.com/MNTLdsgn/omarchy-winvm-terminal.git
+cd omarchy-winvm-terminal
+./install.sh
+```
+
+*(If you already downloaded a Windows 11 ISO, you can pass it directly: `./install.sh --iso ~/Downloads/Win11.iso`. If you already have a Windows VM in `libvirt`, `./install.sh` detects it and leaves your existing VM intact.)*
+
+### Option B: Install Plugin via Omarchy CLI First
 
 ```bash
 omarchy plugin add https://github.com/MNTLdsgn/omarchy-winvm-terminal.git --enable
-```
-
-*(Note: Installing an Omarchy plugin only copies the desktop widget files. Because GPU power control and `libvirt` require administrator (`sudo`) permissions, you complete Step 2 once in your terminal.)*
-
-### Step 2: Set Up Your Windows VM (Skip if You Already Have One)
-
-If you haven't created a GPU-passthrough Windows 11 VM yet, download a Windows 11 ISO from Microsoft, then run the helper script (it backs up your bootloader/initramfs configs first and auto-detects your GPU):
-
-```bash
 cd ~/.config/omarchy/plugins/io.github.mntldsgn.winvm-terminal
-./setup/setup-vfio.sh ~/Downloads/Win11.iso
+./install.sh
 ```
 
-Then **reboot** so IOMMU and `vfio-pci` take effect, open `virt-manager` to finish installing Windows, and install the **Looking Glass Host** + **VirtIO** drivers inside Windows.
+*(Note: Installing an Omarchy plugin only copies the desktop widget files. Running `./install.sh` completes the `sudo` system configuration for VFIO and GPU power control.)*
 
-### Step 3: Enable Auto GPU Sleep / Prepare
-
-Run the host helper installer. It auto-detects your dedicated GPU PCI address, audio device, PCIe root port, and VM name, and asks before making changes:
-
-```bash
-cd ~/.config/omarchy/plugins/io.github.mntldsgn.winvm-terminal
-./setup/install-host.sh
-```
-
-That's it! The widget appears on your desktop with the `[Prepare GPU]` / `[Sleep GPU]` button right next to the VM status badge.
+Then **reboot** so IOMMU and `vfio-pci` take effect, open `virt-manager` (or click `[⚙ CONFIG]`) to finish installing Windows, and install the **VirtIO drivers** (`~/VMs/isos/virtio-win.iso`) + **Looking Glass Host** inside Windows.
 
 ---
 
@@ -106,11 +100,11 @@ Nothing is permanent. You can cleanly remove every system change without touchin
 
 1. **Remove GPU sleep service, sudoers rule, and launch scripts** (keeps your VM intact):
    ```bash
-   ~/.config/omarchy/plugins/io.github.mntldsgn.winvm-terminal/setup/install-host.sh --uninstall
+   ~/.config/omarchy/plugins/io.github.mntldsgn.winvm-terminal/install.sh --uninstall
    ```
-2. **Optional — Revert VFIO bootloader/kernel changes** (add `--purge` only if you also want to delete the VM disk image):
+2. **Optional — Remove GPU sleep + revert VFIO bootloader/kernel changes** (keeps your VM disk):
    ```bash
-   ~/.config/omarchy/plugins/io.github.mntldsgn.winvm-terminal/setup/setup-vfio.sh --revert
+   ~/.config/omarchy/plugins/io.github.mntldsgn.winvm-terminal/install.sh --uninstall-all
    ```
 3. **Remove the Omarchy plugin:**
    ```bash
