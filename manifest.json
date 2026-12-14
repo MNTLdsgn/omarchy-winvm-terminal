@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.mntldsgn.winvm-terminal",
+  "name": "WinVM Terminal",
+  "version": "1.1.0",
+  "author": "MNTLdsgn",
+  "description": "Floating desktop Windows GPU-passthrough VM terminal with automatic battery GPU sleep (D3cold) and on-demand/AC charger passthrough preparation.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

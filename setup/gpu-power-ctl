@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONF_FILE="/etc/winvm-terminal/gpu.conf"
+if [[ -r "$CONF_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONF_FILE"
+fi
+
+detect_dgpu() {
+  local dev cls boot
+  for dev in /sys/bus/pci/devices/*; do
+    [[ -r "$dev/class" ]] || continue
+    cls=$(<"$dev/class")
+    # Display controller classes: 0x0300xx (VGA), 0x0302xx (3D)
+    if [[ "$cls" == 0x0300* || "$cls" == 0x0302* ]]; then
+      boot="0"
+      [[ -r "$dev/boot_vga" ]] && boot=$(<"$dev/boot_vga")
+      if [[ "$boot" != "1" ]]; then
+        basename "$dev"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+if [[ -z "${GPU_DEV:-}" ]]; then
+  GPU_DEV=$(detect_dgpu || true)
+fi
+
+if [[ -z "${AUD_DEV:-}" && -n "${GPU_DEV:-}" ]]; then
+  local_aud="${GPU_DEV%.*}.1"
+  if [[ -e "/sys/bus/pci/devices/$local_aud" ]]; then
+    AUD_DEV="$local_aud"
+  else
+    AUD_DEV=""
+  fi
+fi
+
+if [[ -z "${ROOT_PORT:-}" && -n "${GPU_DEV:-}" && -e "/sys/bus/pci/devices/$GPU_DEV" ]]; then
+  ROOT_PORT=$(basename "$(dirname "$(readlink -f "/sys/bus/pci/devices/$GPU_DEV")")")
+fi
+
+if [[ -z "${VM_NAME:-}" ]]; then
+  VM_NAME=$(virsh -c qemu:///system list --all --name 2>/dev/null | awk 'NF {print; exit}' || true)
+  VM_NAME="${VM_NAME:-win11-vfio}"
+fi
+
+LOCK_FILE="/run/gpu-power-ctl.lock"
+
+is_on_ac() {
+  local supply type
+  for supply in /sys/class/power_supply/*; do
+    [[ -r "$supply/online" && -r "$supply/type" ]] || continue
+    type=$(<"$supply/type")
+    [[ "$type" == "Mains" || "$type" == "USB" ]] || continue
+    if [[ $(<"$supply/online") == "1" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_vm_state() {
+  local st
+  st=$(virsh -c qemu:///system domstate "$VM_NAME" 2>/dev/null || true)
+  st=$(printf '%s' "$st" | tr -d '\r' | head -n1)
+  if [[ -z "$st" ]]; then
+    echo "shut off"
+  else
+    echo "$st"
+  fi
+}
+
+get_driver() {
+  local dev="$1"
+  if [[ -n "$dev" && -L "/sys/bus/pci/devices/$dev/driver" ]]; then
+    basename "$(readlink -f "/sys/bus/pci/devices/$dev/driver")"
+  else
+    echo "none"
+  fi
+}
+
+read_bat_watts() {
+  local bat p_uw cur_ua volt_uv
+  for bat in /sys/class/power_supply/BAT*; do
+    if [[ -r "$bat/power_now" ]]; then
+      p_uw=$(<"$bat/power_now")
+      if [[ -n "$p_uw" && "$p_uw" =~ ^[0-9]+$ ]]; then
+        awk -v uw="$p_uw" 'BEGIN { printf "%.1f", uw / 1000000.0 }'
+        return 0
+      fi
+    elif [[ -r "$bat/current_now" && -r "$bat/voltage_now" ]]; then
+      cur_ua=$(<"$bat/current_now")
+      volt_uv=$(<"$bat/voltage_now")
+      if [[ "$cur_ua" =~ ^[0-9]+$ && "$volt_uv" =~ ^[0-9]+$ ]]; then
+        awk -v ua="$cur_ua" -v uv="$volt_uv" 'BEGIN { printf "%.1f", (ua * uv) / 1000000000000.0 }'
+        return 0
+      fi
+    fi
+  done
+  echo "0.0"
+}
+
+print_status() {
+  local gpu_present="false"
+  local aud_present="false"
+  local driver="none"
+  local gpu_state="removed"
+  local root_state="unknown"
+  local root_runtime="unknown"
+  local on_ac="false"
+  local vm_state
+  local prepared="false"
+  local sleeping="false"
+  local power_w
+
+  [[ -n "${GPU_DEV:-}" && -e "/sys/bus/pci/devices/$GPU_DEV" ]] && gpu_present="true"
+  [[ -n "${AUD_DEV:-}" && -e "/sys/bus/pci/devices/$AUD_DEV" ]] && aud_present="true"
+
+  if [[ "$gpu_present" == "true" ]]; then
+    driver=$(get_driver "$GPU_DEV")
+    gpu_state=$(cat "/sys/bus/pci/devices/$GPU_DEV/power_state" 2>/dev/null || echo "unknown")
+  fi
+
+  if [[ -n "${ROOT_PORT:-}" && -e "/sys/bus/pci/devices/$ROOT_PORT" ]]; then
+    root_state=$(cat "/sys/bus/pci/devices/$ROOT_PORT/power_state" 2>/dev/null || echo "unknown")
+    root_runtime=$(cat "/sys/bus/pci/devices/$ROOT_PORT/power/runtime_status" 2>/dev/null || echo "unknown")
+  fi
+
+  if is_on_ac; then
+    on_ac="true"
+  fi
+
+  vm_state=$(get_vm_state)
+  power_w=$(read_bat_watts)
+
+  if [[ "$gpu_present" == "true" && "$driver" == "vfio-pci" && "$gpu_state" == "D0" ]]; then
+    prepared="true"
+  fi
+
+  if [[ "$gpu_present" == "false" && "$aud_present" == "false" ]]; then
+    sleeping="true"
+  fi
+
+  printf '{"gpuPresent":%s,"driver":"%s","gpuPowerState":"%s","rootPowerState":"%s","rootRuntime":"%s","onAc":%s,"vmState":"%s","prepared":%s,"sleeping":%s,"powerWatts":"%s"}\n' \
+    "$gpu_present" "$driver" "$gpu_state" "$root_state" "$root_runtime" "$on_ac" "$vm_state" "$prepared" "$sleeping" "$power_w"
+}
+
+require_root() {
+  if [[ "$EUID" -ne 0 ]]; then
+    echo "Root privileges required for $1" >&2
+    exit 1
+  fi
+}
+
+acquire_lock() {
+  exec 9>"$LOCK_FILE"
+  flock -w 15 9
+}
+
+unbind_and_remove() {
+  local dev="$1"
+  [[ -n "$dev" ]] || return 0
+  local path="/sys/bus/pci/devices/$dev"
+  [[ -e "$path" ]] || return 0
+  if [[ -e "$path/driver/unbind" ]]; then
+    printf '%s' "$dev" > "$path/driver/unbind" 2>/dev/null || true
+    sleep 0.1
+  fi
+  if [[ -e "$path/remove" ]]; then
+    printf '1' > "$path/remove" 2>/dev/null || true
+  fi
+}
+
+do_sleep() {
+  require_root "sleep"
+  acquire_lock
+
+  local vm_state
+  vm_state=$(get_vm_state)
+  if [[ "$vm_state" != "shut off" ]]; then
+    echo "Refusing to sleep GPU while $VM_NAME is $vm_state" >&2
+    exit 2
+  fi
+
+  unbind_and_remove "${AUD_DEV:-}"
+  unbind_and_remove "${GPU_DEV:-}"
+
+  if [[ -n "${ROOT_PORT:-}" && -e "/sys/bus/pci/devices/$ROOT_PORT" ]]; then
+    if [[ -w "/sys/bus/pci/devices/$ROOT_PORT/d3cold_allowed" ]]; then
+      printf '1' > "/sys/bus/pci/devices/$ROOT_PORT/d3cold_allowed" 2>/dev/null || true
+    fi
+    if [[ -w "/sys/bus/pci/devices/$ROOT_PORT/power/control" ]]; then
+      printf 'auto' > "/sys/bus/pci/devices/$ROOT_PORT/power/control" 2>/dev/null || true
+    fi
+
+    local i st
+    for i in $(seq 1 30); do
+      st=$(cat "/sys/bus/pci/devices/$ROOT_PORT/power_state" 2>/dev/null || echo "")
+      if [[ "$st" == "D3cold" || "$st" == "D3hot" ]]; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+
+  print_status
+}
+
+bind_vfio_dev() {
+  local dev="$1"
+  [[ -n "$dev" ]] || return 0
+  local path="/sys/bus/pci/devices/$dev"
+  [[ -e "$path" ]] || return 1
+
+  local cur_drv
+  cur_drv=$(get_driver "$dev")
+  if [[ "$cur_drv" != "vfio-pci" ]]; then
+    if [[ "$cur_drv" != "none" && -e "$path/driver/unbind" ]]; then
+      printf '%s' "$dev" > "$path/driver/unbind" 2>/dev/null || true
+      sleep 0.1
+    fi
+    if [[ -w "$path/driver_override" ]]; then
+      printf 'vfio-pci' > "$path/driver_override"
+    fi
+    printf '%s' "$dev" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    if [[ "$(get_driver "$dev")" != "vfio-pci" && -w /sys/bus/pci/drivers/vfio-pci/bind ]]; then
+      printf '%s' "$dev" > /sys/bus/pci/drivers/vfio-pci/bind 2>/dev/null || true
+    fi
+  fi
+
+  if [[ -w "$path/power/control" ]]; then
+    printf 'on' > "$path/power/control" 2>/dev/null || true
+  fi
+}
+
+do_prepare() {
+  require_root "prepare"
+  acquire_lock
+
+  modprobe vfio_pci 2>/dev/null || true
+
+  if [[ -n "${ROOT_PORT:-}" && -w "/sys/bus/pci/devices/$ROOT_PORT/power/control" ]]; then
+    printf 'on' > "/sys/bus/pci/devices/$ROOT_PORT/power/control" 2>/dev/null || true
+  fi
+
+  if [[ -z "${GPU_DEV:-}" ]] || [[ ! -e "/sys/bus/pci/devices/$GPU_DEV" ]] || [[ -n "${AUD_DEV:-}" && ! -e "/sys/bus/pci/devices/$AUD_DEV" ]]; then
+    printf '1' > /sys/bus/pci/rescan
+    local i
+    for i in $(seq 1 30); do
+      if [[ -z "${GPU_DEV:-}" ]]; then
+        GPU_DEV=$(detect_dgpu || true)
+      fi
+      if [[ -n "${GPU_DEV:-}" && -e "/sys/bus/pci/devices/$GPU_DEV" ]]; then
+        if [[ -z "${AUD_DEV:-}" || -e "/sys/bus/pci/devices/$AUD_DEV" ]]; then
+          break
+        fi
+      fi
+      sleep 0.1
+    done
+  fi
+
+  bind_vfio_dev "${GPU_DEV:-}"
+  bind_vfio_dev "${AUD_DEV:-}"
+
+  print_status
+}
+
+do_auto() {
+  require_root "auto"
+  if is_on_ac; then
+    do_prepare
+  else
+    local vm_state
+    vm_state=$(get_vm_state)
+    if [[ "$vm_state" != "shut off" ]]; then
+      print_status
+      exit 0
+    fi
+    do_sleep
+  fi
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  status)
+    print_status
+    ;;
+  sleep)
+    do_sleep
+    ;;
+  prepare)
+    do_prepare
+    ;;
+  auto)
+    do_auto
+    ;;
+  *)
+    echo "Usage: gpu-power-ctl [status|sleep|prepare|auto]" >&2
+    exit 1
+    ;;
+esac

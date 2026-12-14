@@ -1,0 +1,18 @@
+{
+  "terminal.title": "winvm · vm terminal",
+  "status.running": "RUNNING",
+  "status.shut_off": "SHUT OFF",
+  "status.busy": "BUSY",
+  "status.unknown": "UNKNOWN",
+  "action.start": "Start",
+  "action.stop": "Stop",
+  "action.kill": "Force Kill",
+  "action.reboot": "Reboot",
+  "action.settings": "Hardware Config",
+  "action.viewer": "Looking Glass",
+  "action.clear": "Clear",
+  "action.refresh": "Refresh",
+  "action.prepare_gpu": "Prepare GPU",
+  "action.sleep_gpu": "Sleep GPU",
+  "prompt.placeholder": "type command (start, stop, kill, reboot, config, viewer, prepare, sleep, alloc, clear)..."
+}
